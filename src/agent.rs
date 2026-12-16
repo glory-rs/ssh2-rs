@@ -144,7 +144,7 @@ impl Agent {
             if ptr.is_null() {
                 None
             } else {
-                Some(util::mkpath(CStr::from_ptr(ptr).to_bytes()))
+                util::mkpath(CStr::from_ptr(ptr).to_bytes()).ok()
             }
         }
     }
