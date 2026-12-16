@@ -69,6 +69,17 @@ fn directory_eof_is_distinct_from_a_read_error() {
         assert!(name == b"." || name == b"..");
     }
 
+    let mut legacy = sftp.opendir(td.path()).unwrap();
+    let eof = loop {
+        match legacy.readdir() {
+            Ok((name, _)) => {
+                assert!(name == ::std::path::Path::new(".") || name == ::std::path::Path::new(".."))
+            }
+            Err(error) => break error,
+        }
+    };
+    assert_eq!(eof.message(), "no more files");
+
     File::create(td.path().join("item")).unwrap();
     let mut dir = sftp.opendir(td.path()).unwrap();
     assert!(dir.readdir_next().unwrap().is_some());

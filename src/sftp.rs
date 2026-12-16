@@ -595,12 +595,8 @@ impl File {
     /// For compatibility this reports EOF as LIBSSH2_ERROR_FILE. Use
     /// `readdir_next` or `readdir_bytes` to distinguish EOF from a read failure.
     pub fn readdir(&mut self) -> Result<(PathBuf, FileStat), Error> {
-        self.readdir_next()?.ok_or_else(|| {
-            Error::new(
-                ErrorCode::Session(raw::LIBSSH2_ERROR_FILE),
-                "no more files",
-            )
-        })
+        self.readdir_next()?
+            .ok_or_else(|| Error::new(ErrorCode::Session(raw::LIBSSH2_ERROR_FILE), "no more files"))
     }
 
     /// Read the next relative filename, including `.` and `..`, or `None` at EOF.

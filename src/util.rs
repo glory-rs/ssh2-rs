@@ -74,5 +74,8 @@ fn remote_path_conversion_handles_non_utf8() {
         ErrorCode::Session(raw::LIBSSH2_ERROR_INVAL)
     );
     #[cfg(unix)]
-    assert_eq!(path2bytes(&mkpath(b"\xff").unwrap()).unwrap().as_ref(), b"\xff");
+    assert_eq!(
+        path2bytes(&mkpath(b"\xff").unwrap()).unwrap().as_ref(),
+        b"\xff"
+    );
 }
