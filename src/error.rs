@@ -199,6 +199,13 @@ impl Error {
                 _ => "unknown error",
             },
         };
+        if msg == "unknown error" {
+            // Keep the numeric code: a bare "unknown error" cannot be diagnosed.
+            return Error {
+                code,
+                msg: Cow::Owned(format!("unknown error ({})", code)),
+            };
+        }
         Error::new(code, msg)
     }
 
@@ -258,4 +265,13 @@ unsafe fn make_error_message(msg: *mut libc::c_char) -> Cow<'static, str> {
                 .ok()
         })
         .unwrap_or_else(|| FALLBACK)
+}
+
+#[test]
+fn unknown_errors_identify_the_numeric_code() {
+    for code in &[ErrorCode::Session(-99999), ErrorCode::SFTP(99999)] {
+        let error = Error::from_errno(*code);
+        assert_eq!(error.code(), *code);
+        assert!(error.message().contains("99999"));
+    }
 }
