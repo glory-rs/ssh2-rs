@@ -13,7 +13,8 @@ fn session_cleanup_and_nonblocking_directory() {
         .parse::<u16>()
         .unwrap();
     let mut session = ssh2::Session::new().unwrap();
-    session.set_tcp_stream(TcpStream::connect(("127.0.0.1", port)).unwrap());
+    let transport = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    session.set_tcp_stream(transport.try_clone().unwrap());
     session.set_timeout(5000);
     session
         .method_pref(ssh2::MethodType::Kex, "diffie-hellman-group14-sha256")
@@ -49,9 +50,19 @@ fn session_cleanup_and_nonblocking_directory() {
         }
     }
     assert_eq!(names, [1, 250, 1]);
-    drop(file);
-    drop(sftp);
-    drop(dir);
+    // File and subsystem Drop must not acquire the session lock, even
+    // if another thread is holding it for an unrelated operation.
+    let guard = session.raw();
+    let (done, completion) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        drop(file);
+        drop(sftp);
+        drop(dir);
+        done.send(()).unwrap();
+    });
+    completion.recv_timeout(Duration::from_secs(2)).unwrap();
+    drop(guard);
+    worker.join().unwrap();
     let mut retries = 0;
     loop {
         assert!(Instant::now() < deadline);
@@ -71,5 +82,13 @@ fn session_cleanup_and_nonblocking_directory() {
     assert!(!session.is_blocking());
     session.set_blocking(true);
     session.sftp().unwrap().shutdown().unwrap();
-    session.disconnect(None, "fixture complete", None).unwrap();
+    let sftp = session.sftp().unwrap();
+    let file = sftp.open("interrupted").unwrap();
+    transport.shutdown(std::net::Shutdown::Both).unwrap();
+    drop(file);
+    assert!(session.drain_sftp().is_err());
+    drop(sftp);
+    // Terminal errors must consume the failed operation, even on disconnect.
+    let _ = session.drain_sftp();
+    assert!(session.drain_sftp().is_ok());
 }
