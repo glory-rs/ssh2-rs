@@ -34,3 +34,10 @@ jobs:
         tests/run_integration_tests.sh
         rustdoc --test README.md -L target
         cargo run --manifest-path systest/Cargo.toml
+    - name: Exercise nonblocking SFTP cleanup on loopback
+      if: matrix.os == 'ubuntu-24.04' && matrix.rust_toolchain == 'stable'
+      run: |
+        python3 -m venv "$RUNNER_TEMP/sftp-fixture"
+        python="$RUNNER_TEMP/sftp-fixture/bin/python"
+        "$python" -m pip install 'paramiko==5.1.0'
+        "$python" tests/loopback.py
