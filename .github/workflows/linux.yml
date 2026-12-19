@@ -2,13 +2,16 @@ name: linux
 
 on:
   push:
-    branches:
-    - master
+    branches: [master]
   pull_request:
-    branches:
-    - master
+    branches: [master]
 
-permissions: {}
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
 
 jobs:
   build:
@@ -19,9 +22,10 @@ jobs:
         rust_toolchain: [stable, beta]
     runs-on: ${{ matrix.os }}
     steps:
-    - uses: actions/checkout@50fbc622fc4ef5163becd7fab6573eac35f8462e # v1.2.0
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         persist-credentials: false
+        submodules: true
     - name: Install Rust
       run: rustup install ${TOOLCHAIN} && rustup default ${TOOLCHAIN}
       env:
@@ -34,3 +38,10 @@ jobs:
         tests/run_integration_tests.sh
         rustdoc --test README.md -L target
         cargo run --manifest-path systest/Cargo.toml
+    - name: Exercise nonblocking SFTP cleanup on loopback
+      if: matrix.os == 'ubuntu-24.04' && matrix.rust_toolchain == 'stable'
+      run: |
+        python3 -m venv "$RUNNER_TEMP/sftp-fixture"
+        python="$RUNNER_TEMP/sftp-fixture/bin/python"
+        "$python" -m pip install 'paramiko==5.1.0'
+        "$python" tests/loopback.py

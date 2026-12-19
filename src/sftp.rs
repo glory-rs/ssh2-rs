@@ -23,6 +23,7 @@ pub struct Sftp {
 struct SftpInnerDropWrapper(Option<SftpInner>);
 struct SftpInner {
     raw: *mut raw::LIBSSH2_SFTP,
+    pending: CloseQueue,
     sess: Arc<Mutex<SessionInner>>,
 }
 
@@ -160,6 +161,7 @@ impl Sftp {
         raw: *mut raw::LIBSSH2_SFTP,
         err: Option<Error>,
         sess: &Arc<Mutex<SessionInner>>,
+        pending: CloseQueue,
     ) -> Result<Self, Error> {
         if raw.is_null() {
             Err(err.unwrap_or_else(Error::unknown))
@@ -167,6 +169,7 @@ impl Sftp {
             Ok(Self {
                 inner: Some(Arc::new(SftpInnerDropWrapper(Some(SftpInner {
                     raw,
+                    pending,
                     sess: Arc::clone(sess),
                 })))),
             })
@@ -224,31 +227,29 @@ impl Sftp {
         self.open_mode(dirname, OpenFlags::READ, 0, OpenType::Dir)
     }
 
-    /// Convenience function to read the files in a directory.
+    /// Collect a directory on a blocking session. For nonblocking sessions,
+    /// retain the handle from `opendir` and call `File::poll_readdir` after
+    /// transport readiness. Do not change the session mode during collection.
     ///
     /// The returned paths are all joined with `dirname` when returned, and the
     /// paths `.` and `..` are filtered out of the returned list.
     pub fn readdir<T: AsRef<Path>>(&self, dirname: T) -> Result<Vec<(PathBuf, FileStat)>, Error> {
+        if !self.lock()?.sess.is_blocking() {
+            return Err(Error::new(
+                ErrorCode::Session(raw::LIBSSH2_ERROR_BAD_USE),
+                "nonblocking sessions require opendir and poll_readdir",
+            ));
+        }
         let mut dir = self.opendir(dirname.as_ref())?;
-        let mut ret = Vec::new();
-        loop {
-            match dir.readdir_next() {
-                Ok(Some((filename, stat))) => {
-                    if &*filename == Path::new(".") || &*filename == Path::new("..") {
-                        continue;
-                    }
-
-                    ret.push((dirname.as_ref().join(&filename), stat))
-                }
-                Ok(None) => break,
-                Err(e) => {
-                    if e.code() != ErrorCode::Session(raw::LIBSSH2_ERROR_EAGAIN) {
-                        return Err(e);
-                    }
-                }
+        let mut entries = Vec::new();
+        let mut scratch = Vec::new();
+        while let Some(stat) = dir.readdir_into(&mut scratch)? {
+            let filename = util::mkpath(&scratch)?;
+            if filename != Path::new(".") && filename != Path::new("..") {
+                entries.push((dirname.as_ref().join(filename), stat));
             }
         }
-        Ok(ret)
+        Ok(entries)
     }
 
     /// Create a directory on the remote file system.
@@ -448,6 +449,7 @@ impl Sftp {
                     .as_ref()
                     .expect("Never unset until shutdown, in which case inner is also unset");
                 let sess = sftp_inner.sess.lock();
+                sess.drain_sftp()?;
                 Ok(LockedSftp {
                     sess,
                     raw: sftp_inner.raw,
@@ -459,8 +461,16 @@ impl Sftp {
         }
     }
 
-    // This method is used by the async ssh crate
-    #[doc(hidden)]
+    /// Complete closes transferred by dropped files, in order. A pending
+    /// close returns EAGAIN and must be retried when the session is ready.
+    /// Other SFTP operations and shutdown also drain this queue first.
+    pub fn drain_closes(&self) -> Result<(), Error> {
+        self.lock().map(|_| ())
+    }
+
+    /// Close this subsystem after all files have been closed or dropped.
+    /// Retry EAGAIN after session readiness. An earlier deferred close error
+    /// is returned before shutdown is attempted.
     pub fn shutdown(&mut self) -> Result<(), Error> {
         // We cannot shutdown the SFTP if files are still open, etc, as these store a ref to the sftp in libssh2.
         // We have to make sure we are the last reference to it.
@@ -473,10 +483,11 @@ impl Sftp {
             "We were holding an Arc<SftpInnerDropWrapper>, \
                     so nobody could unset this (set on creation)",
         );
-        let rc = inner
-            .sess
-            .lock()
-            .rc(unsafe { raw::libssh2_sftp_shutdown(inner.raw) });
+        let rc = {
+            let session = inner.sess.lock();
+            session.drain_sftp()?;
+            session.rc(unsafe { raw::libssh2_sftp_shutdown(inner.raw) })
+        };
 
         // EAGAIN leaves the native handle alive so shutdown can be retried (or
         // completed by Drop). Every other result consumes the native handle.
@@ -526,18 +537,52 @@ impl Sftp {
     }
 }
 
+// The session lock serializes consumers. Producers only take the queue
+// lock, which must never be held across network I/O.
+fn drain_handles<T: Copy>(
+    queue: &Mutex<std::collections::VecDeque<T>>,
+    mut close: impl FnMut(T) -> Result<(), Error>,
+) -> Result<(), Error> {
+    loop {
+        let handle = queue.lock().front().copied();
+        let Some(handle) = handle else { return Ok(()) };
+        let result = close(handle);
+        if matches!(&result, Err(e) if e.code()==ErrorCode::Session(raw::LIBSSH2_ERROR_EAGAIN)) {
+            return result;
+        }
+        let _ = queue.lock().pop_front();
+        result?;
+    }
+}
+
+// A queued pointer is owned exclusively by this session. File drops
+// enqueue before releasing their Arc, so Shutdown is always last for
+// its subsystem. No queued item retains the session itself.
+#[derive(Clone, Copy)]
+pub(crate) enum Close {
+    File(*mut raw::LIBSSH2_SFTP, *mut raw::LIBSSH2_SFTP_HANDLE),
+    Shutdown(*mut raw::LIBSSH2_SFTP),
+}
+pub(crate) type CloseQueue = Arc<Mutex<std::collections::VecDeque<Close>>>;
+
+impl SessionInner {
+    pub(crate) fn drain_sftp(&self) -> Result<(), Error> {
+        drain_handles(&self.sftp_closes, |item| match item {
+            Close::File(sftp, file) => {
+                // Safety: the caller holds the session mutex (or exclusive
+                // ownership at teardown). Only EAGAIN retains the pointer.
+                let rc = unsafe { raw::libssh2_sftp_close_handle(file) };
+                Sftp::error_code_into_result(self.raw, sftp, rc)
+            }
+            Close::Shutdown(sftp) => self.rc(unsafe { raw::libssh2_sftp_shutdown(sftp) }),
+        })
+    }
+}
+
 impl Drop for SftpInnerDropWrapper {
     fn drop(&mut self) {
-        // Check we were not early-dropped
         if let Some(inner) = self.0.take() {
-            let sess = inner.sess.lock();
-            // Set ssh2 to blocking during the drop
-            let was_blocking = sess.is_blocking();
-            sess.set_blocking(true);
-            // The shutdown statement can go wrong and return an error code, but we are too late
-            // in the execution to recover it.
-            let _shutdown_result = unsafe { raw::libssh2_sftp_shutdown(inner.raw) };
-            sess.set_blocking(was_blocking);
+            inner.pending.lock().push_back(Close::Shutdown(inner.raw));
         }
     }
 }
@@ -607,16 +652,30 @@ impl File {
         Ok(Some((util::mkpath(&bytes)?, stat)))
     }
 
-    /// Read the next wire name without interpreting it as a client OS path.
-    /// Only a zero return from libssh2 means EOF. Read failures remain errors.
-    pub fn readdir_bytes(&mut self) -> Result<Option<(Vec<u8>, FileStat)>, Error> {
-        let locked = self.lock()?;
+    /// Attempt one directory read. On Pending, retain this handle and wait
+    /// for the session's block directions before polling again. This method
+    /// does not register a waker.
+    pub fn poll_readdir(&mut self) -> Result<std::task::Poll<Option<(PathBuf, FileStat)>>, Error> {
+        directory_poll(self.readdir_next())
+    }
 
-        // libssh2 through 1.10.0 skips entries if the buffer
-        // is not large enough: it's not enough to resize and try again
-        // on getting an error. So, we make it quite large here.
-        // See <https://github.com/alexcrichton/ssh2-rs/issues/217>.
-        let mut buf = Vec::<u8>::with_capacity(4 * 1024);
+    /// Read the next relative filename as bytes, including `.` and `..`.
+    ///
+    /// Use this when filenames may not be representable on the client OS.
+    /// Returns `Ok(None)` at the end of the directory. Read errors, including
+    /// `LIBSSH2_ERROR_EAGAIN` on a nonblocking session, are returned as errors.
+    pub fn readdir_bytes(&mut self) -> Result<Option<(Vec<u8>, FileStat)>, Error> {
+        let mut buf = Vec::new();
+        Ok(self.readdir_into(&mut buf)?.map(|stat| (buf, stat)))
+    }
+
+    /// Read one name into caller-owned scratch space. EOF and errors leave
+    /// the buffer empty. Retain its allocation across retries and entries.
+    pub fn readdir_into(&mut self, buf: &mut Vec<u8>) -> Result<Option<FileStat>, Error> {
+        // libssh2 through 1.10 skips entries on short buffers (issue 217).
+        buf.clear();
+        buf.reserve(4096);
+        let locked = self.lock()?;
         let mut stat = unsafe { mem::zeroed() };
         let mut rc;
         loop {
@@ -645,7 +704,7 @@ impl File {
         unsafe {
             buf.set_len(rc as usize);
         }
-        Ok(Some((buf, FileStat::from_raw(&stat))))
+        Ok(Some(FileStat::from_raw(&stat)))
     }
 
     /// This function causes the remote server to synchronize the file data and
@@ -665,6 +724,7 @@ impl File {
                         so nobody could unset this (set on creation)",
                 );
                 let sess = sftp_inner.sess.lock();
+                sess.drain_sftp()?;
                 Ok(LockedFile {
                     sess,
                     raw: file_inner.raw,
@@ -762,6 +822,24 @@ impl Write for File {
     }
 }
 
+fn directory_poll<T>(result: Result<T, Error>) -> Result<std::task::Poll<T>, Error> {
+    match result {
+        Err(e) if e.code() == ErrorCode::Session(raw::LIBSSH2_ERROR_EAGAIN) => {
+            Ok(std::task::Poll::Pending)
+        }
+        other => other.map(std::task::Poll::Ready),
+    }
+}
+
+fn relative_position(base: u64, offset: i64) -> io::Result<u64> {
+    base.checked_add_signed(offset).ok_or_else(|| {
+        io::Error::new(
+            ErrorKind::InvalidInput,
+            "seek outside the SFTP offset range",
+        )
+    })
+}
+
 impl Seek for File {
     /// Move the file handle's internal pointer to an arbitrary location.
     ///
@@ -779,11 +857,11 @@ impl Seek for File {
             SeekFrom::Current(offset) => {
                 let locked = self.lock()?;
                 let cur = unsafe { raw::libssh2_sftp_tell64(locked.raw) };
-                (cur as i64 + offset) as u64
+                relative_position(cur, offset)?
             }
             SeekFrom::End(offset) => match self.stat() {
                 Ok(s) => match s.size {
-                    Some(size) => (size as i64 + offset) as u64,
+                    Some(size) => relative_position(size, offset)?,
                     None => return Err(io::Error::new(ErrorKind::Other, "no file size available")),
                 },
                 Err(e) => return Err(io::Error::new(ErrorKind::Other, e)),
@@ -797,19 +875,12 @@ impl Seek for File {
 
 impl Drop for File {
     fn drop(&mut self) {
-        // Set ssh2 to blocking if the file was not closed yet (by .close()).
-        if let Some(file_inner) = self.inner.take() {
-            let sftp_inner = file_inner.sftp.0.as_ref().expect(
-                "We are holding an Arc<SftpInnerDropWrapper>, \
-                    so nobody could unset this (set on creation)",
-            );
-            let sess_inner = sftp_inner.sess.lock();
-            let was_blocking = sess_inner.is_blocking();
-            sess_inner.set_blocking(true);
-            // The close statement can go wrong and return an error code, but we are too late
-            // in the execution to recover it.
-            let _close_handle_result = unsafe { raw::libssh2_sftp_close_handle(file_inner.raw) };
-            sess_inner.set_blocking(was_blocking);
+        if let Some(file) = self.inner.take() {
+            let owner = file.sftp.0.as_ref().expect("live SFTP handle");
+            owner
+                .pending
+                .lock()
+                .push_back(Close::File(owner.raw, file.raw));
         }
     }
 }
@@ -904,5 +975,97 @@ impl FileType {
             raw::LIBSSH2_SFTP_S_IFSOCK => FileType::Socket,
             other => FileType::Other(other),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::task::Poll;
+
+    #[test]
+    fn deferred_closes_keep_pending_and_consume_terminal_errors() {
+        use super::*;
+        let q = Mutex::new(std::collections::VecDeque::from(vec![1, 2]));
+        for _ in 0..2 {
+            assert!(drain_handles(&q, |h| {
+                assert_eq!(h, 1);
+                assert!(q.try_lock().is_some());
+                Err(Error::from_errno(ErrorCode::Session(
+                    raw::LIBSSH2_ERROR_EAGAIN,
+                )))
+            })
+            .is_err());
+        }
+        assert!(drain_handles(&q, |h| {
+            assert_eq!(h, 1);
+            Err(Error::unknown())
+        })
+        .is_err());
+        drain_handles(&q, |h| {
+            assert_eq!(h, 2);
+            Ok(())
+        })
+        .unwrap();
+        assert!(q.lock().is_empty());
+    }
+    #[test]
+    fn directory_scratch_survives_errors() {
+        use super::*;
+        let mut file = File { inner: None };
+        let mut scratch = vec![1; 8192];
+        let address = scratch.as_ptr();
+        for _ in 0..3 {
+            assert!(file.readdir_into(&mut scratch).is_err());
+            assert!(scratch.is_empty());
+            assert_eq!(scratch.as_ptr(), address);
+        }
+    }
+    #[test]
+    fn relative_seek_checks_unsigned_boundaries() {
+        let half = 1u64 << 63;
+        for (base, delta, expected) in [
+            (0, -1, None),
+            (0, 0, Some(0)),
+            (half - 1, 1, Some(half)),
+            (half, i64::MIN, Some(0)),
+            (half - 1, i64::MIN, None),
+            (u64::MAX, 1, None),
+            (u64::MAX, -1, Some(u64::MAX - 1)),
+        ] {
+            match expected {
+                Some(pos) => assert_eq!(relative_position(base, delta).unwrap(), pos),
+                None => assert_eq!(
+                    relative_position(base, delta).unwrap_err().kind(),
+                    ErrorKind::InvalidInput
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn directory_read_yields_control_without_losing_progress() {
+        let again = || {
+            Err(Error::from_errno(ErrorCode::Session(
+                raw::LIBSSH2_ERROR_EAGAIN,
+            )))
+        };
+        let mut input = vec![Ok(Some("a")), again(), again(), Ok(Some("b")), Ok(None)].into_iter();
+        for expected in [
+            Poll::Ready(Some("a")),
+            Poll::Pending,
+            Poll::Pending,
+            Poll::Ready(Some("b")),
+            Poll::Ready(None),
+        ] {
+            assert_eq!(directory_poll(input.next().unwrap()).unwrap(), expected);
+        }
+        let code = ErrorCode::Session(raw::LIBSSH2_ERROR_FILE);
+        assert_eq!(
+            directory_poll::<()>(Err(Error::from_errno(code)))
+                .unwrap_err()
+                .code(),
+            code
+        );
     }
 }
