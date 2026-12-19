@@ -213,11 +213,15 @@ fn shutdown_with_open_file_keeps_sftp_usable() {
 
 #[cfg(unix)]
 #[test]
-fn non_utf8_names_survive_directory_reads_and_realpath() {
+fn filename_bytes_survive_directory_reads_and_realpath() {
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
 
     let td = TempDir::new().unwrap();
+    // APFS rejects invalid UTF-8 before the SFTP server can read the entry.
+    #[cfg(target_os = "macos")]
+    let name = "entry-\u{6587}".as_bytes();
+    #[cfg(not(target_os = "macos"))]
     let name = b"entry-\xff";
     let path = td.path().join(OsStr::from_bytes(name));
     File::create(&path).unwrap();
